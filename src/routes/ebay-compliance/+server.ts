@@ -3,8 +3,8 @@ import { env } from '$env/dynamic/private';
 import crypto from 'node:crypto';
 
 // CONFIGURATION
-const VERIFICATION_TOKEN = env.VERIFICATION_TOKEN;
-const ENDPOINT = env.EBAY_ENDPOINT_URL; // e.g. https://your-domain.com/api/ebay-deletion
+const VERIFICATION_TOKEN = env.EBAY_VERIFICATION_TOKEN;
+const ENDPOINT = env.EBAY_ENDPOINT_URL;
 const EBAY_CLIENT_ID = env.EBAY_CLIENT_ID;
 const EBAY_CLIENT_SECRET = env.EBAY_CLIENT_SECRET;
 
