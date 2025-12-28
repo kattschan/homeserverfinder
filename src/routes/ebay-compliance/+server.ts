@@ -1,91 +1,153 @@
-// src/routes/api/ebay-webhook/+server.js
-import { json } from '@sveltejs/kit';
-import {
-	EBAY_CLIENT_ID,
-	EBAY_CLIENT_SECRET,
-	EBAY_DEV_ID,
-	EBAY_VERIFICATION_TOKEN,
-	EBAY_ENDPOINT_URL
-} from '$env/static/private';
-// The SDK is a CommonJS module, so we might need a default import depending on your setup
-import EventNotificationSDK from 'event-notification-nodejs-sdk';
+import { json, type RequestHandler } from '@sveltejs/kit';
+import { env } from '$env/dynamic/private';
+import crypto from 'node:crypto';
 
-// 1. Configure the SDK
-const config = {
-	PRODUCTION: {
-		clientId: EBAY_CLIENT_ID,
-		clientSecret: EBAY_CLIENT_SECRET,
-		devId: EBAY_DEV_ID,
-		baseUrl: 'api.ebay.com', // Use 'api.sandbox.ebay.com' for sandbox
-		env: 'PRODUCTION'
-	},
-	// The endpoint URL you registered in eBay Portal
-	endpoint: EBAY_ENDPOINT_URL,
-	verificationToken: EBAY_VERIFICATION_TOKEN
-};
+// CONFIGURATION
+const VERIFICATION_TOKEN = env.VERIFICATION_TOKEN;
+const ENDPOINT = env.EBAY_ENDPOINT_URL; // e.g. https://your-domain.com/api/ebay-deletion
+const EBAY_CLIENT_ID = env.EBAY_CLIENT_ID;
+const EBAY_CLIENT_SECRET = env.EBAY_CLIENT_SECRET;
 
-const ENVIRONMENT = 'PRODUCTION'; // Change to 'SANDBOX' for testing
-
-// 2. Handle the Verification Challenge (GET)
-export async function GET({ url }) {
+/**
+ * GET: Handle eBay Challenge Code Verification
+ */
+export const GET: RequestHandler = async ({ url }) => {
 	const challengeCode = url.searchParams.get('challenge_code');
 
-	if (!challengeCode) {
-		return new Response('Missing challenge_code', { status: 400 });
+	if (!challengeCode || !VERIFICATION_TOKEN || !ENDPOINT) {
+		return new Response('Missing configuration or challenge_code', { status: 500 });
 	}
 
 	try {
-		// Calculate the challenge response using the SDK
-		const challengeResponse = EventNotificationSDK.validateEndpoint(
-			challengeCode,
-			config
-		);
+		// Create the hash: SHA256(challengeCode + verificationToken + endpoint)
+		const hash = crypto.createHash('sha256');
+		hash.update(challengeCode);
+		hash.update(VERIFICATION_TOKEN);
+		hash.update(ENDPOINT);
+		const challengeResponse = hash.digest('hex');
 
-		// eBay expects a JSON response with the challengeResponse field
 		return json({ challengeResponse }, { status: 200 });
+	} catch (error) {
+		console.error('eBay Challenge Error:', error);
+		return new Response('Internal Server Error', { status: 500 });
+	}
+};
+
+/**
+ * POST: Handle Account Deletion Notification
+ */
+export const POST: RequestHandler = async ({ request }) => {
+	try {
+		// 1. Get and decode the X-EBAY-SIGNATURE header
+		const xEbaySignature = request.headers.get('x-ebay-signature');
+		if (!xEbaySignature) {
+			return new Response('Missing X-Ebay-Signature header', { status: 400 });
+		}
+
+		const decodedSignature = JSON.parse(Buffer.from(xEbaySignature, 'base64').toString('utf-8'));
+		const kid = decodedSignature.kid;
+		const signature = decodedSignature.signature;
+
+		// 2. Fetch the Public Key from eBay
+		const publicKeyRaw = await getEbayPublicKey(kid);
+		if (!publicKeyRaw) {
+			return new Response('Failed to retrieve public key', { status: 500 });
+		}
+
+		// 3. Verify the Signature
+		// Format the key as PEM if it isn't already (standard Node crypto needs PEM framing)
+		const publicKeyPem = formatPublicKey(publicKeyRaw);
+
+		// Get the raw body buffer for verification (important: do not parse JSON yet)
+		const arrayBuffer = await request.arrayBuffer();
+		const bodyBuffer = Buffer.from(arrayBuffer);
+
+		const verifier = crypto.createVerify('sha1');
+		verifier.update(bodyBuffer);
+		const signatureBuffer = Buffer.from(signature, 'base64');
+
+		const isValid = verifier.verify(publicKeyPem, signatureBuffer);
+
+		if (!isValid) {
+			console.warn('eBay Signature Verification Failed');
+			return new Response(null, { status: 412 }); // Precondition Failed
+		}
+
+		// 4. Process the Deletion
+		// Now it is safe to parse the body
+		const payload = JSON.parse(bodyBuffer.toString('utf-8'));
+
+		// TODO: Implement your database deletion logic here using payload
+		console.log('Processing deletion for:', payload);
+
+		return new Response(null, { status: 200 });
 
 	} catch (error) {
-		console.error('eBay Verification Failed:', error);
-		return new Response('Verification failed', { status: 500 });
+		console.error('eBay Notification Error:', error);
+		return new Response('Internal Server Error', { status: 500 });
+	}
+};
+
+/**
+ * Fetches the OAuth token using Client Credentials grant
+ */
+async function getOAuthToken(): Promise<string | null> {
+	const authHeader = Buffer.from(`${EBAY_CLIENT_ID}:${EBAY_CLIENT_SECRET}`).toString('base64');
+
+	try {
+		const res = await fetch('https://api.ebay.com/identity/v1/oauth2/token', {
+			method: 'POST',
+			headers: {
+				'Content-Type': 'application/x-www-form-urlencoded',
+				'Authorization': `Basic ${authHeader}`
+			},
+			body: 'grant_type=client_credentials&scope=https%3A%2F%2Fapi.ebay.com%2Foauth%2Fapi_scope'
+		});
+
+		if (!res.ok) throw new Error(`Auth failed: ${res.statusText}`);
+
+		const data = await res.json();
+		return data.access_token;
+	} catch (e) {
+		console.error('Error fetching OAuth token:', e);
+		return null;
 	}
 }
 
-// 3. Handle the Notification Payload (POST)
-export async function POST({ request }) {
+/**
+ * Fetches the specific Public Key needed to verify the signature
+ */
+async function getEbayPublicKey(kid: string): Promise<string | null> {
+	const token = await getOAuthToken();
+	if (!token) return null;
+
 	try {
-		// Get the signature header
-		const signature = request.headers.get('x-ebay-signature');
-		if (!signature) {
-			return new Response('Missing x-ebay-signature', { status: 400 });
-		}
-
-		// Get the body content
-		const body = await request.json();
-
-		// Verify the signature and process the message
-		// The SDK validates the signature against the body
-		const responseCode = await EventNotificationSDK.process(
-			body,
-			signature,
-			config,
-			ENVIRONMENT
-		);
-
-		if (responseCode === 204) {
-			if (body.metadata?.topic === 'MARKETPLACE_ACCOUNT_DELETION') {
-				const username = body.notification?.data?.username;
-				return new Response(`Account deletion request received for user: ${username}`, { status: 200 });
+		const res = await fetch(`https://api.ebay.com/commerce/notification/v1/public_key/${kid}`, {
+			headers: {
+				'Authorization': `Bearer ${token}`
 			}
+		});
 
-			return new Response(null, { status: 204 });
-		} else {
-			// SDK returned a non-success code (e.g. signature mismatch)
-			console.error('eBay SDK rejected the signature');
-			return new Response('Signature validation failed', { status: 412 });
-		}
+		if (!res.ok) throw new Error(`Key fetch failed: ${res.statusText}`);
 
-	} catch (error) {
-		console.error('Error processing eBay notification:', error);
-		return new Response('Internal Server Error', { status: 500 });
+		const data = await res.json();
+		return data.key;
+	} catch (e) {
+		console.error('Error fetching public key:', e);
+		return null;
 	}
+}
+
+/**
+ * Formats the raw eBay key into valid PEM format
+ */
+function formatPublicKey(key: string): string {
+	// If it already has headers, return it
+	if (key.includes('-----BEGIN PUBLIC KEY-----')) return key;
+
+	// Otherwise, ensure it has the correct PEM headers and newlines
+	// eBay keys typically come as a raw string that needs headers
+	// The Python code manually sliced it; Node is usually more forgiving with formatting
+	// but explicit headers are safer.
+	return `-----BEGIN PUBLIC KEY-----\n${key}\n-----END PUBLIC KEY-----`;
 }
